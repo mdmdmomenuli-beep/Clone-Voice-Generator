@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>বাংলা ভয়েস স্টুডিও</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;background:#0d1020;color:#eef;font:16px/1.5 system-ui,sans-serif}
+main{max-width:520px;margin:auto;padding:16px}
+label{display:block;margin:14px 0 4px}
+input,textarea,select,button{box-sizing:border-box;width:100%;padding:12px;border-radius:10px;border:1px solid #334;background:#171b30;color:#eef;font:inherit}
+button{margin-top:18px;background:#7b3ff2;border:0;font-weight:700}
+button:disabled{opacity:.5}
+audio,a{width:100%;display:block;margin-top:12px;color:#5ee}
+details{margin-top:8px}
+</style>
+</head>
+<body>
+<main>
+<h2>🎙️ বাংলা ভয়েস স্টুডিও</h2>
+<details id="setup" open><summary>সেটিংস (একবার দিলেই হবে)</summary>
+<label>রিপোজিটরি (username/repo)</label><input id="repo" autocapitalize="off">
+<label>GitHub টোকেন</label><input id="token" type="password">
+</details>
+<label>লেখা</label><textarea id="text" rows="7" maxlength="12000" placeholder="এখানে বাংলা লিখুন"></textarea>
+<label>অডিও বা ভিডিও আপলোড করুন (ভয়েস নমুনা, ৫–১০ সেকেন্ড)</label><input id="file" type="file" accept="audio/*,video/*"><audio id="preview" controls hidden></audio>
+<label>নমুনায় যা বলা হয়েছে (দিলে ভালো)</label><input id="ref">
+<label>কোয়ালিটি</label><select id="steps"><option value="32">ভালো</option><option value="16">দ্রুত (পরীক্ষার জন্য)</option></select>
+<button id="go">ভয়েস তৈরি করুন</button>
+<p id="status"></p>
+<div id="out"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+for (const k of ['repo','token']) {
+  try { $(k).value = localStorage.getItem(k) || ''; } catch {}
+}
+if ($('repo').value && $('token').value) $('setup').open = false;
+const say = t => $('status').textContent = t;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const repo = () => $('repo').value.trim();
+
+async function gh(path, opts = {}, accept = 'application/vnd.github+json') {
+  return fetch(`https://api.github.com/repos/${repo()}${path}`, {
+    ...opts, cache: 'no-store',
+    headers: { Authorization: `Bearer ${$('token').value.trim()}`, Accept: accept }
+  });
+}
+async function must(res, what) {
+  if (!res.ok) throw new Error(`${what} হয়নি (${res.status}). রিপোর নাম ও টোকেনের পারমিশন দেখুন।`);
+  return res;
+}
+
+// Audio or video -> mono 48 kHz WAV, leading silence cut, at most 12 seconds, as base64
+async function toWav(file) {
+  const ac = new AudioContext();
+  const src = await ac.decodeAudioData(await file.arrayBuffer());
+  ac.close();
+  const first = src.getChannelData(0).findIndex(s => Math.abs(s) > 0.02);
+  const from = Math.max(0, first / src.sampleRate - 0.1);
+  const rate = 48000, len = Math.ceil(Math.min(src.duration - from, 12) * rate);
+  const off = new OfflineAudioContext(1, len, rate);
+  const node = off.createBufferSource();
+  node.buffer = src; node.connect(off.destination); node.start(0, from);
+  const data = (await off.startRendering()).getChannelData(0);
+  const v = new DataView(new ArrayBuffer(44 + data.length * 2));
+  const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  str(0,'RIFF'); v.setUint32(4, 36 + data.length * 2, true); str(8,'WAVEfmt ');
+  v.setUint32(16,16,true); v.setUint16(20,1,true); v.setUint16(22,1,true);
+  v.setUint32(24,rate,true); v.setUint32(28,rate*2,true); v.setUint16(32,2,true); v.setUint16(34,16,true);
+  str(36,'data'); v.setUint32(40, data.length * 2, true);
+  data.forEach((s, i) => v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, s)) * 32767, true));
+  const bytes = new Uint8Array(v.buffer);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 32768) bin += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return btoa(bin);
+}
+
+$('file').onchange = () => {
+  const f = $('file').files[0];
+  $('preview').hidden = !f;
+  if (f) $('preview').src = URL.createObjectURL(f);
+};
+
+$('go').onclick = async () => {
+  const text = $('text').value.trim();
+  const file = $('file').files[0];
+  if (!repo() || !$('token').value || !text || !file) return say('রিপো, টোকেন, লেখা আর ভয়েস নমুনা দিন।');
+  try { for (const k of ['repo','token']) localStorage.setItem(k, $(k).value.trim()); } catch {}
+  $('go').disabled = true; $('out').innerHTML = '';
+  try {
+    const id = 'v' + Date.now();
+    const branch = (await (await must(await gh(''), 'রিপো খোলা')).json()).default_branch;
+    say('ভয়েস নমুনা আপলোড হচ্ছে…');
+    const voice = `voices/upload-${id}.wav`;
+    await must(await gh(`/contents/${voice}`, { method: 'PUT',
+      body: JSON.stringify({ message: 'Add voice sample', content: await toWav(file), branch }) }), 'আপলোড');
+    await must(await gh('/actions/workflows/tts.yml/dispatches', { method: 'POST', body: JSON.stringify({
+      ref: branch, inputs: { text, voice, ref_text: $('ref').value.trim(), steps: $('steps').value, job_id: id } }) }), 'কাজ শুরু');
+    const start = Date.now();
+    while (true) {
+      say(`তৈরি হচ্ছে… ${Math.floor((Date.now() - start) / 60000)} মিনিট হলো। পেজটা খোলা রাখুন।`);
+      await sleep(10000);
+      const res = await gh(`/contents/outputs/${id}.wav?ref=${branch}`, {}, 'application/vnd.github.raw+json');
+      if (res.ok) {
+        const url = URL.createObjectURL(new Blob([await res.arrayBuffer()], { type: 'audio/wav' }));
+        $('out').innerHTML = `<audio controls src="${url}"></audio><a download="${id}.wav" href="${url}">⬇️ ডাউনলোড করুন</a>`;
+        say('✅ তৈরি হয়ে গেছে!');
+        break;
+      }
+      const runs = await (await must(await gh('/actions/workflows/tts.yml/runs?per_page=20'), 'অবস্থা দেখা')).json();
+      const run = runs.workflow_runs.find(r => r.display_title === `tts ${id}`);
+      if (run && run.status === 'completed' && run.conclusion !== 'success')
+        throw new Error('কাজটা ব্যর্থ হয়েছে। GitHub-এর Actions ট্যাবে লগ দেখুন।');
+      if (Date.now() - start > 7 * 3600e3) throw new Error('অনেক সময় লাগছে। Actions ট্যাব দেখুন।');
+    }
+  } catch (e) { say('❌ ' + e.message); }
+  $('go').disabled = false;
+};
+</script>
+</body>
+</html>

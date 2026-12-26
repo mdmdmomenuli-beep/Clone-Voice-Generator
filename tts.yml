@@ -1,0 +1,97 @@
+name: Make voice
+run-name: tts ${{ inputs.job_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      text:     { description: "লেখা (স্ক্রিপ্ট)", required: true }
+      voice:    { description: "ভয়েস নমুনার ফাইল, যেমন voices/my.wav", required: true }
+      ref_text: { description: "নমুনায় যা বলা হয়েছে (ঐচ্ছিক)", default: "" }
+      steps:    { description: "কোয়ালিটি", type: choice, options: ["32", "16"], default: "32" }
+      job_id:   { description: "ফাইলের নাম", default: "voice" }
+
+permissions:
+  contents: write
+
+env:
+  TTS_TEXT: ${{ inputs.text }}
+  TTS_VOICE: ${{ inputs.voice }}
+  TTS_REF_TEXT: ${{ inputs.ref_text }}
+  TTS_STEPS: ${{ inputs.steps }}
+  TTS_JOB_ID: ${{ inputs.job_id }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      parts: ${{ steps.p.outputs.parts }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        run: python3 tts/generate.py plan >> "$GITHUB_OUTPUT"
+
+  speak:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.plan.outputs.parts) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: .github/workflows/tts.yml
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-omnivoice-v1
+      - run: |
+          pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install omnivoice==0.2.1 transformers==5.19.0
+      - name: Clean the voice sample
+        run: |
+          command -v ffmpeg >/dev/null || { sudo apt-get update && sudo apt-get install -y ffmpeg; }
+          curl -sSLf -o /tmp/deep-filter https://github.com/Rikorose/DeepFilterNet/releases/download/v0.5.6/deep-filter-0.5.6-x86_64-unknown-linux-musl
+          echo "70775e251eee44c0f2451a1e833326cf8bcbbe304d3e7cd12851e6fce72ef7da  /tmp/deep-filter" | sha256sum -c
+          chmod +x /tmp/deep-filter
+          test -f "$TTS_VOICE"
+          ffmpeg -v error -y -i "$TTS_VOICE" -ac 1 -ar 48000 -c:a pcm_s16le /tmp/sample.wav
+          /tmp/deep-filter -o /tmp/clean /tmp/sample.wav
+          cp /tmp/clean/sample.wav "$TTS_VOICE"
+      - run: python tts/generate.py speak ${{ matrix.part }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.part }}
+          path: parts/*.wav
+
+  join:
+    needs: speak
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+      - run: python3 tts/generate.py join
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voice
+          path: outputs/*.wav
+      - name: Save to repository
+        run: |
+          git config user.name "tts-bot"
+          git config user.email "tts-bot@users.noreply.github.com"
+          git add -f outputs/*.wav
+          case "$TTS_VOICE" in voices/upload-*.wav) git rm -q --ignore-unmatch -- "$TTS_VOICE" ;; esac
+          git commit -m "Add voice"
+          for i in 1 2 3 4 5; do
+            git pull --rebase && git push && exit 0
+            sleep 5
+          done
+          exit 1
